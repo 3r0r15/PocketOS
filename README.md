@@ -5,18 +5,19 @@
 * **BLE-клавиатура** (HID over GATT) — работает везде: калькулятор, оболочка, ввод текста
 * **Виртуальная клавиатура в стиле Bruce** — три слоя (abc / ABC / #+=), навигация кнопками
 
-> ⚠️ Код проверен на настоящем MicroPython (unix-порт, float одинарной точности, как на ESP32) с эмуляцией экрана, кнопок и BLE-клавиатуры — 58 + 30 + 13 + 11 + 15 проверок проходят. **На самом устройстве не запускался.** Что может потребовать подстройки — в конце.
+
 
 ## Установка
 
 1. Установите MicroPython на плату. Скачайте свежий `ESP32_GENERIC` с https://micropython.org/download/ESP32_GENERIC/ и:
    ```
-   pip install esptool mpremote
+   pip install "bitstring==4.0.2"
+   pip install esptool==4.6.2
+   pip install mpremote
    esptool.py --chip esp32 --port PORT erase_flash
    esptool.py --chip esp32 --port PORT --baud 460800 write_flash -z 0x1000 ESP32_GENERIC-xxxx.bin
    ```
    (`PORT` — COM5 / /dev/ttyUSB0 / /dev/cu.usbserial-*. Нужен драйвер CH9102.)
-   Заводскую прошивку потом можно вернуть через M5Burner.
 2. Загрузите проект: `./deploy.sh PORT` (или вручную `mpremote cp ... :`).
 3. Устройство перезагрузится и покажет заставку. Включать/выключать — по умолчанию кнопка C (PWR) 2 с / меню «Power off».
 
