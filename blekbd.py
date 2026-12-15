@@ -1,6 +1,7 @@
 # BLE-хост для HID-клавиатур (HID over GATT, сервис 0x1812).
 # Только "сырой" модуль bluetooth - без aioble. Экспериментальный код:
 # сопряжение у разных клавиатур отличается.
+import gc
 import bluetooth
 import time
 import json
@@ -36,6 +37,8 @@ _U_PROTO = bluetooth.UUID(0x2A4E)
 _U_CCCD = bluetooth.UUID(0x2902)
 
 _BONDS = '/bonds.json'
+_Q_MAX = 48
+DEBUG = True         # печатать события в USB-консоль (mpremote repl)
 MITM = True          # False - если клавиатура не подключается из-за запроса ключа
 
 
@@ -56,6 +59,7 @@ class BleKbd:
         self.secrets = {}
         self.dirty = False
         self._load()
+        self.q = []
         self.found = {}
         self.scanning = False
         self.state = 'idle'
@@ -147,6 +151,10 @@ class BleKbd:
         self.disconnect()
 
     def tick(self):
+        n = 0
+        while self.q and n < 40:
+            self._handle(self.q.pop(0))
+            n += 1
         now = _ms()
         st = self.state
         dt = time.ticks_diff(now, self.t0)
@@ -165,11 +173,13 @@ class BleKbd:
                 self.reconn_until = 0
             elif time.ticks_diff(now, self.t_try) > 12000:
                 self._start_connect()
-        if self.dirty:
+        if self.dirty and self.state in ('ready', 'idle', 'error'):
             self._save()
 
     # ---------- внутреннее ----------
     def _set(self, st, msg=''):
+        if DEBUG:
+            print('BLE state ->', st, msg)
         self.state = st
         self.msg = msg
         self.t0 = _ms()
@@ -191,12 +201,13 @@ class BleKbd:
     def _reset_disc(self):
         self.svc = None
         self.chars = []
-        self.dscs = []
+        self.cccds = []
         self.wq = []
         self.cur_w = None
         self.rep_handles = set()
 
     def _start_connect(self):
+        gc.collect()
         self._reset_disc()
         self.t_try = _ms()
         self._set('connecting')
@@ -211,6 +222,7 @@ class BleKbd:
             self._fail('connect: %s' % e)
 
     def _start_disc(self):
+        gc.collect()
         self._set('discovering')
         self._reset_disc()
         try:
@@ -235,19 +247,18 @@ class BleKbd:
         self.reconn_until = 0
 
     def _build_targets(self):
-        chars = sorted(self.chars, key=lambda c: c[0])
+        chars = sorted(self.chars)              # кортежи из int: по value handle
         cccd = {}
-        for dh, u in self.dscs:
-            if u == _U_CCCD:
-                owner = None
-                for c in chars:
-                    if c[0] < dh:
-                        owner = c
-                if owner is not None:
-                    cccd[owner[0]] = dh
-        boot = [c for c in chars if c[2] == _U_BOOT_IN and (c[1] & 0x10) and c[0] in cccd]
-        proto = [c for c in chars if c[2] == _U_PROTO]
-        reps = [c for c in chars if c[2] == _U_REPORT and (c[1] & 0x10) and c[0] in cccd]
+        for idx in range(len(chars)):
+            c = chars[idx]
+            hi = chars[idx + 1][3] if idx + 1 < len(chars) else 0xFFFF
+            for dh in self.cccds:
+                if c[0] < dh < hi:
+                    cccd[c[0]] = dh
+                    break
+        boot = [c for c in chars if c[2] == 2 and (c[1] & 0x10) and c[0] in cccd]
+        proto = [c for c in chars if c[2] == 3]
+        reps = [c for c in chars if c[2] == 1 and (c[1] & 0x10) and c[0] in cccd]
         self.wq = []
         self.rep_handles = set()
         if boot and proto:
@@ -279,99 +290,12 @@ class BleKbd:
             self.found[addr] = [atype, name, rssi, kb]
 
     def _irq(self, ev, data):
-        if ev == _SCAN_RESULT:
-            atype, addr, advt, rssi, adv = data
-            self._on_scan(atype, bytes(addr), advt, rssi, bytes(adv))
-        elif ev == _SCAN_DONE:
-            self.scanning = False
-        elif ev == _PERIPHERAL_CONNECT:
-            conn, atype, addr = data
-            if self.state != 'connecting':
-                return
-            self.conn = conn
-            self._set('pairing')
-            try:
-                self.ble.gap_pair(conn)
-            except Exception as e:
-                self._fail('pair: %s' % e)
-        elif ev == _PERIPHERAL_DISCONNECT:
-            was = self.state
-            self.conn = None
-            self.prev = []
-            if was in ('ready', 'pairing', 'discovering', 'subscribing'):
-                if was == 'ready' and self.auto and not self.user_off:
-                    self.reconn_until = time.ticks_add(_ms(), 120000)
-                    self.t_try = _ms()
-                    self._set('idle')
-                elif was != 'ready':
-                    self._set('error', 'disconnected during ' + was)
-                else:
-                    self._set('idle')
-        elif ev == _ENCRYPTION_UPDATE:
-            conn, enc, auth, bonded, ksize = data
-            if enc:
-                self.passkey = None
-                if self.state == 'pairing':
-                    self._start_disc()
-                elif self.state == 'subscribing':
-                    self._next_write()
-            elif self.state == 'pairing':
-                self._fail('pairing failed')
-        elif ev == _PASSKEY_ACTION:
-            conn, action, pk = data
-            try:
-                if action == _PK_DISPLAY:
-                    pk = int.from_bytes(os.urandom(4), 'little') % 1000000
-                    self.passkey = pk
-                    self.ble.gap_passkey(conn, action, pk)
-                elif action == _PK_NUMCMP:
-                    self.passkey = pk
-                    self.ble.gap_passkey(conn, action, 1)
-                elif action == _PK_INPUT:
-                    self.need_input = (conn, action)
-            except Exception as e:
-                self._fail('passkey: %s' % e)
-        elif ev == _SERVICE_RESULT:
-            conn, start, end, uuid = data
-            if uuid == _U_HID:
-                self.svc = (start, end)
-        elif ev == _SERVICE_DONE:
-            if self.svc is None:
-                self._fail('no HID service')
-            else:
-                self.ble.gattc_discover_characteristics(self.conn, self.svc[0], self.svc[1])
-        elif ev == _CHAR_RESULT:
-            conn, dh, vh, props, uuid = data
-            self.chars.append((vh, props, bluetooth.UUID(uuid) if not isinstance(uuid, bluetooth.UUID) else uuid))
-        elif ev == _CHAR_DONE:
-            self.ble.gattc_discover_descriptors(self.conn, self.svc[0], self.svc[1])
-        elif ev == _DESC_RESULT:
-            conn, dh, uuid = data
-            self.dscs.append((dh, uuid))
-        elif ev == _DESC_DONE:
-            self._build_targets()
-        elif ev == _WRITE_DONE:
-            conn, vh, status = data
-            if status == 0:
-                self._next_write()
-            elif status in (5, 15) and not self.retry and self.cur_w is not None:
-                self.retry = True
-                self.wq.insert(0, self.cur_w)
-                try:
-                    self.ble.gap_pair(self.conn)
-                except Exception as e:
-                    self._fail('pair: %s' % e)
-            else:
-                self._fail('write status %d' % status)
-        elif ev == _NOTIFY:
-            conn, vh, nd = data
-            if vh in self.rep_handles:
-                self.prev, ks = hid.parse_report(self.prev, bytes(nd))
-                if ks:
-                    self.keys.extend(ks)
-                    if len(self.keys) > 32:
-                        del self.keys[:len(self.keys) - 32]
-        elif ev == _GET_SECRET:
+        # ВАЖНО: на ESP32 обработчик выполняется в задаче NimBLE с очень маленьким
+        # стеком. Здесь только копируем данные в очередь (без вложенных вызовов,
+        # без print, без обращений к BLE API); всё остальное делает _handle()
+        # из tick() в основном потоке. UUID из data не храним - они переиспользуются.
+        q = self.q
+        if ev == _GET_SECRET:
             sec_type, index, key = data
             if key is None:
                 i = 0
@@ -395,6 +319,129 @@ class BleKbd:
             self.secrets[key] = value
             self.dirty = True
             return True
+        elif ev == _SCAN_RESULT:
+            if len(q) < _Q_MAX:
+                q.append((5, data[0], bytes(data[1]), data[3], bytes(data[4])))
+        elif ev == _SCAN_DONE:
+            q.append((6,))
+        elif ev == _PERIPHERAL_CONNECT:
+            q.append((7, data[0]))
+        elif ev == _PERIPHERAL_DISCONNECT:
+            q.append((8, data[0]))
+        elif ev == _ENCRYPTION_UPDATE:
+            q.append((28, data[0], data[1]))
+        elif ev == _PASSKEY_ACTION:
+            q.append((31, data[0], data[1], data[2]))
+        elif ev == _SERVICE_RESULT:
+            q.append((9, data[1], data[2], data[3] == _U_HID))
+        elif ev == _SERVICE_DONE:
+            q.append((10,))
+        elif ev == _CHAR_RESULT:
+            u = data[4]
+            k = 1 if u == _U_REPORT else (2 if u == _U_BOOT_IN else (3 if u == _U_PROTO else 0))
+            q.append((11, data[1], data[2], data[3], k))
+        elif ev == _CHAR_DONE:
+            q.append((12,))
+        elif ev == _DESC_RESULT:
+            if data[2] == _U_CCCD:
+                q.append((13, data[1]))
+        elif ev == _DESC_DONE:
+            q.append((14,))
+        elif ev == _WRITE_DONE:
+            q.append((17, data[2]))
+        elif ev == _NOTIFY:
+            q.append((18, data[1], bytes(data[2])))
+
+    def _handle(self, it):
+        """Обработка события из очереди - в основном потоке, стека хватает."""
+        ev = it[0]
+        if DEBUG and ev != 5 and ev != 18:
+            print('BLE ev', ev, it[1:])
+        if ev == 5:
+            self._on_scan(it[1], it[2], 0, it[3], it[4])
+        elif ev == 6:
+            self.scanning = False
+        elif ev == 7:
+            if self.state != 'connecting':
+                return
+            self.conn = it[1]
+            self._set('pairing')
+            try:
+                self.ble.gap_pair(self.conn)
+            except Exception as e:
+                self._fail('pair: %s' % e)
+        elif ev == 8:
+            was = self.state
+            self.conn = None
+            self.prev = []
+            if was in ('ready', 'pairing', 'discovering', 'subscribing'):
+                if was == 'ready' and self.auto and not self.user_off:
+                    self.reconn_until = time.ticks_add(_ms(), 120000)
+                    self.t_try = _ms()
+                    self._set('idle')
+                elif was != 'ready':
+                    self._set('error', 'disconnected during ' + was)
+                else:
+                    self._set('idle')
+        elif ev == 28:
+            if it[2]:
+                self.passkey = None
+                if self.state == 'pairing':
+                    self._start_disc()
+                elif self.state == 'subscribing':
+                    self._next_write()
+            elif self.state == 'pairing':
+                self._fail('pairing failed')
+        elif ev == 31:
+            conn, action, pk = it[1], it[2], it[3]
+            try:
+                if action == _PK_DISPLAY:
+                    pk = int.from_bytes(os.urandom(4), 'little') % 1000000
+                    self.passkey = pk
+                    self.ble.gap_passkey(conn, action, pk)
+                elif action == _PK_NUMCMP:
+                    self.passkey = pk
+                    self.ble.gap_passkey(conn, action, 1)
+                elif action == _PK_INPUT:
+                    self.need_input = (conn, action)
+            except Exception as e:
+                self._fail('passkey: %s' % e)
+        elif ev == 9:
+            if it[3]:
+                self.svc = (it[1], it[2])
+        elif ev == 10:
+            if self.svc is None:
+                self._fail('no HID service')
+            else:
+                self.ble.gattc_discover_characteristics(self.conn, self.svc[0], self.svc[1])
+        elif ev == 11:
+            self.chars.append((it[2], it[3], it[4], it[1]))     # value_h, props, kind, def_h
+        elif ev == 12:
+            self.ble.gattc_discover_descriptors(self.conn, self.svc[0], self.svc[1])
+        elif ev == 13:
+            self.cccds.append(it[1])
+        elif ev == 14:
+            self._build_targets()
+        elif ev == 17:
+            status = it[1]
+            if status == 0:
+                self._next_write()
+            elif status in (5, 15) and not self.retry and self.cur_w is not None:
+                self.retry = True
+                self.wq.insert(0, self.cur_w)
+                try:
+                    self.ble.gap_pair(self.conn)
+                except Exception as e:
+                    self._fail('pair: %s' % e)
+            else:
+                self._fail('write status %d' % status)
+        elif ev == 18:
+            if it[1] in self.rep_handles:
+                self.prev, ks = hid.parse_report(self.prev, it[2])
+                if ks:
+                    self.keys.extend(ks)
+                    if len(self.keys) > 32:
+                        del self.keys[:len(self.keys) - 32]
 
     # ---------- хранилище связей ----------
     def _load(self):
@@ -417,3 +464,4 @@ class BleKbd:
                 json.dump(d, f)
         except Exception:
             pass
+
